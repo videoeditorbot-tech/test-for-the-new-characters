@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-تجهيز صور الشخصيات المولّدة (Gemini / Canva / Dreamina ...) لتبقى جاهزة للبوت.
+تجهيز صور الشخصيات والأزياء والخلفيات المولّدة (Gemini / Canva / Dreamina ...) لتبقى جاهزة للبوت.
 بيشتغل على جهازك (مش على السيرفر)، وبيعمل لكل شخصية:
   1. إزالة الخلفية (خلفية سادة أخضر/أبيض/أي لون، أو rembg لو متثبّت)
   2. قص الفراغ حوالين الشخصية
@@ -10,6 +10,8 @@
 شكل مجلد الإدخال (RAW):
     raw/hero/neutral.png  raw/hero/shock.png ...        (مجلد لكل شخصية)
     أو ملفات مسطّحة:  raw/hero_neutral.png  raw/car_taxi_shock.jpg
+    زي (للبشر فقط):   raw/hero--prison_neutral.jpg  (→ characters/hero/outfits/prison/neutral.png)
+    خلفية 16:9:        raw/bg_forest_day.jpg  (→ backgrounds/bg_forest_day.png بمقاس 1600x900)
 التعبيرات: neutral talk happy sad angry shock thinking  (+ walk_1 walk_2 run_1 run_2 اختياري)
 
 التشغيل:
@@ -41,26 +43,80 @@ EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 # ------------------------------------------------------------------ تقسيم أسماء الملفات
-def discover(raw: Path) -> dict[str, dict[str, Path]]:
-    chars: dict[str, dict[str, Path]] = {}
+OUTFITS = {"prison", "rich", "office", "worker", "doctor", "chef", "poor", "sport"}
 
-    def add(name: str, pose: str, p: Path) -> None:
-        name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")
+
+def _clean(n: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", n.lower()).strip("_")
+
+
+def discover(raw: Path) -> tuple[dict[tuple[str, str], dict[str, Path]], list[Path]]:
+    """يرجّع (الشخصيات، الخلفيات). مفتاح الشخصية = (الاسم، الزي) والزي "" = الأصلي.
+    صيغ الأسماء:
+      hero_neutral.jpg            hero--prison_neutral.jpg (زي)          bg_forest_day.jpg (خلفية)
+      hero/neutral.png            hero/outfits/prison/neutral.png         backgrounds/bg_forest_day.png
+    """
+    chars: dict[tuple[str, str], dict[str, Path]] = {}
+    bgs: list[Path] = []
+
+    def add(name: str, outfit: str, pose: str, p: Path) -> None:
+        name, outfit = _clean(name), _clean(outfit)
         if name and pose in KNOWN:
-            chars.setdefault(name, {})[pose] = p
+            if outfit and outfit not in OUTFITS:
+                print(f"   ! زي غير معروف '{outfit}' للشخصية {name} (المعروفة: {', '.join(sorted(OUTFITS))}) — هيتحفظ برضه")
+            chars.setdefault((name, outfit), {})[pose] = p
 
     for p in sorted(raw.rglob("*")):
         if p.suffix.lower() not in EXTS or not p.is_file():
             continue
         stem = p.stem.lower()
-        if p.parent != raw and stem in KNOWN:      # <char>/<pose>.png (أي عمق مجلدات)
-            add(p.parent.name, stem, p)
+        parts = [x.lower() for x in p.relative_to(raw).parts[:-1]]
+        if "backgrounds" in parts or (stem.startswith("bg_") and not any(stem.endswith("_" + k) for k in KNOWN)):
+            bgs.append(p)
             continue
-        for pose in sorted(KNOWN, key=len, reverse=True):   # <char>_<pose>.png
+        if "outfits" in parts and stem in KNOWN:               # <char>/outfits/<outfit>/<pose>
+            i = parts.index("outfits")
+            if i >= 1 and i + 1 < len(parts):
+                add(parts[i - 1], parts[i + 1], stem, p)
+            continue
+        if parts and stem in KNOWN:                            # <char>/<pose>
+            add(parts[-1], "", stem, p)
+            continue
+        for pose in sorted(KNOWN, key=len, reverse=True):      # <char>[--outfit]_<pose>
             if stem.endswith("_" + pose):
-                add(stem[: -(len(pose) + 1)], pose, p)
+                prefix = stem[: -(len(pose) + 1)]
+                char, _, outfit = prefix.partition("--")
+                add(char, outfit, pose, p)
                 break
-    return chars
+        else:
+            print(f"   ! اتجاهل الملف (اسمه مش على الصيغة): {p.relative_to(raw)}")
+    return chars, bgs
+
+
+def process_background(src: Path, out_dir: Path, colors: int, size: tuple[int, int] = (1600, 900)) -> int:
+    """خلفية 16:9 بمقاس 1600x900 (قص من النص لو النسبة مختلفة) PNG بدون ألفا، مضغوط."""
+    img = Image.open(src).convert("RGB")
+    tw, th = size
+    ratio, tr = img.width / img.height, tw / th
+    if ratio > tr:
+        nw = round(img.height * tr); x = (img.width - nw) // 2
+        img = img.crop((x, 0, x + nw, img.height))
+    elif ratio < tr:
+        nh = round(img.width / tr); y = (img.height - nh) // 2
+        img = img.crop((0, y, img.width, y + nh))
+    if abs(ratio / tr - 1) > 0.04:
+        print(f"   ! {src.name}: الصورة مش 16:9 فاتقص منها جزء — ولّدها 16:9 المرة الجاية")
+    img = img.resize(size, Image.Resampling.LANCZOS)
+    name = _clean(src.stem)
+    if not name.startswith("bg_"):
+        name = "bg_" + name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"{name}.png"
+    if colors and colors <= 256:
+        img.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG).save(dest, optimize=True)
+    else:
+        img.save(dest, optimize=True)
+    return dest.stat().st_size
 
 
 # ------------------------------------------------------------------ إزالة الخلفية
@@ -140,7 +196,7 @@ def alpha_bbox(img: Image.Image):
 
 
 # ------------------------------------------------------------------ تجهيز شخصية
-def process_character(name: str, poses: dict[str, Path], out_root: Path, size: tuple[int, int],
+def process_character(name: str, poses: dict[str, Path], out_dir: Path, size: tuple[int, int],
                       tol: int, holes: bool, use_rembg: bool, colors: int) -> int:
     W, H = size
     margin_x, margin_top, margin_bottom = int(W * 0.04), int(H * 0.03), int(H * 0.012)
@@ -169,7 +225,6 @@ def process_character(name: str, poses: dict[str, Path], out_root: Path, size: t
         print(f"   ! {name}: تعبير '{worst}' عريض/طويل جداً فصغّر الشخصية كلها {100 - int(s / scales[ref] * 100)}% — "
               f"الأفضل تعيد توليده بدراع أقرب للجسم")
 
-    out_dir = out_root / name
     out_dir.mkdir(parents=True, exist_ok=True)
     total = 0
     for pose, im in cut.items():
@@ -188,14 +243,16 @@ def process_character(name: str, poses: dict[str, Path], out_root: Path, size: t
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="تجهيز صور الشخصيات للبوت")
+    ap = argparse.ArgumentParser(description="تجهيز الشخصيات والأزياء والخلفيات للبوت")
     ap.add_argument("raw", type=Path, help="مجلد الصور الخام")
-    ap.add_argument("-o", "--out", type=Path, default=Path("out_characters"))
+    ap.add_argument("-o", "--out", type=Path, default=Path("out_characters"), help="مجلد الشخصيات (assets/characters)")
+    ap.add_argument("--bg-out", type=Path, default=None, help="مجلد الخلفيات (assets/backgrounds). لو مش محدد: <out>/../backgrounds")
     ap.add_argument("--size", default="500x860")
     ap.add_argument("--tol", type=int, default=40)
     ap.add_argument("--holes", action="store_true")
     ap.add_argument("--rembg", action="store_true")
-    ap.add_argument("--colors", type=int, default=256, help="0 = بدون ضغط ألوان")
+    ap.add_argument("--colors", type=int, default=256, help="ضغط ألوان الشخصيات. 0 = بدون ضغط")
+    ap.add_argument("--bg-colors", type=int, default=256, help="ضغط ألوان الخلفيات. 0 = بدون ضغط")
     a = ap.parse_args()
 
     m = re.fullmatch(r"(\d+)x(\d+)", a.size)
@@ -203,18 +260,26 @@ def main() -> int:
         print("--size لازم يكون زي 500x860")
         return 2
     size = (int(m[1]), int(m[2]))
+    bg_out = a.bg_out or (a.out.parent / "backgrounds")
 
-    chars = discover(a.raw)
-    if not chars:
+    chars, bgs = discover(a.raw)
+    if not chars and not bgs:
         print("مفيش صور بأسماء صح. راجع شكل المجلد في أول الملف.")
         return 1
 
     grand = 0
-    for name, poses in sorted(chars.items()):
+    for (name, outfit), poses in sorted(chars.items()):
+        label = f"{name} [زي: {outfit}]" if outfit else name
         miss = [e for e in EMOTIONS if e not in poses]
-        print(f"- {name}: {len(poses)} صورة" + (f"  (ناقص: {', '.join(miss)} → هيبدّلها neutral)" if miss else ""))
-        grand += process_character(name, poses, a.out, size, a.tol, a.holes, a.rembg, a.colors)
-    print(f"\nتم: {len(chars)} شخصية → {a.out}  |  الحجم الكلي {grand / 1e6:.1f} MB")
+        print(f"- {label}: {len(poses)} صورة" + (f"  (ناقص: {', '.join(miss)} → هيتبدّل بالأصلي/neutral)" if miss else ""))
+        dest = a.out / name / "outfits" / outfit if outfit else a.out / name
+        grand += process_character(name, poses, dest, size, a.tol, a.holes, a.rembg, a.colors)
+    for b in bgs:
+        try:
+            grand += process_background(b, bg_out, a.bg_colors)
+        except Exception as e:  # noqa: BLE001
+            print(f"   ! خلفية {b.name} فشلت: {e}")
+    print(f"\nتم: {len({c for c, _ in chars})} شخصية ({len(chars)} مجموعة صور بالأزياء) + {len(bgs)} خلفية  |  الحجم الكلي {grand / 1e6:.1f} MB")
     print("المساحة المتاحة على السيرفر 512MB (مستخدم ~179MB). خلّي الإضافة أقل من ~150MB.")
     return 0
 
