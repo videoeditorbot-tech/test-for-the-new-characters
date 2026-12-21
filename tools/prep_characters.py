@@ -1,223 +1,79 @@
-#!/usr/bin/env python3
-"""
-تجهيز صور الشخصيات المولّدة (Gemini / Canva / Dreamina ...) لتبقى جاهزة للبوت.
-بيشتغل على جهازك (مش على السيرفر)، وبيعمل لكل شخصية:
-  1. إزالة الخلفية (خلفية سادة أخضر/أبيض/أي لون، أو rembg لو متثبّت)
-  2. قص الفراغ حوالين الشخصية
-  3. توحيد المقياس: كل تعبيرات الشخصية بنفس المقياس ونفس خط الأرض (مهم عشان ما تكبرش/تصغرش بين المشاهد)
-  4. حفظ PNG شفاف بمقاس موحّد (افتراضي 500x860) مضغوط لتوفير مساحة السيرفر
+# تجهيز الشخصيات تلقائياً على GitHub (من غير ما تشغّل أي حاجة على جهازك).
+# الاستخدام من التابلت:
+#   1) افتح الريبو > مجلد raw > Add file > Upload files، وارفع صور الشخصيات والخلفيات بأسماء زي: hero_neutral.png  hero--prison_neutral.jpg (زي)  bg_forest_day.jpg (خلفية)
+#      (أو ارفع ZIP واحد فيه الصور). 2) Commit changes.
+#   3) استنى دقيقة: الـ Action بيشيل الخلفية ويوحّد المقاس ويحط الناتج في assets/characters ويمسح raw.
+#   4) السيرفر بيسحب التحديث (Restart/Deploy من لوحة الاستضافة).
+# تشغيل يدوي بإعدادات مختلفة: تبويب Actions > Prep characters > Run workflow.
+name: Prep characters
 
-شكل مجلد الإدخال (RAW):
-    raw/hero/neutral.png  raw/hero/shock.png ...        (مجلد لكل شخصية)
-    أو ملفات مسطّحة:  raw/hero_neutral.png  raw/car_taxi_shock.jpg
-التعبيرات: neutral talk happy sad angry shock thinking  (+ walk_1 walk_2 run_1 run_2 اختياري)
+on:
+  push:
+    paths:
+      - "raw/**"
+  workflow_dispatch:
+    inputs:
+      tol:
+        description: "حساسية إزالة الخلفية (ارفعها لو فضلت هالة، قلّلها لو أكلت من الشخصية)"
+        default: "40"
+      holes:
+        description: "شيل الخلفية المحبوسة بين الدراع والجسم (true/false)"
+        default: "false"
+      size:
+        description: "مقاس الإخراج"
+        default: "500x860"
+      colors:
+        description: "عدد ألوان الضغط (0 = بدون ضغط)"
+        default: "256"
 
-التشغيل:
-    pip install pillow            (و rembg اختياري لو الخلفية معقدة)
-    python tools/prep_characters.py raw -o out_characters
-    ثم انسخ out_characters/* جوه assets/characters/ على السيرفر (أو ابعتهم ZIP للبوت: characters/<name>/...)
-    (من التابلت: ارفع الصور في raw/ على GitHub والـ Action بيشغّله لوحده — شوف .github/workflows/prep-characters.yml)
+permissions:
+  contents: write
 
-خيارات مفيدة:
-    --size 500x860     مقاس الإخراج (النسبة الأصلية 350x600 تقريباً)
-    --tol 40           حساسية إزالة الخلفية (ارفعها لو فضلت هالة، وقلّلها لو أكلت من الشخصية)
-    --holes            يشيل الخلفية المحبوسة بين الدراع والجسم كمان (خطر لو الشخصية لابسة نفس اللون)
-    --rembg            استخدم rembg بدل اللون السادة
-    --colors 256       ضغط الألوان (0 = بدون ضغط، حجم أكبر)
-"""
-from __future__ import annotations
+concurrency:
+  group: prep-characters
+  cancel-in-progress: false
 
-import argparse
-import re
-import sys
-from pathlib import Path
+jobs:
+  prep:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-EMOTIONS = ["neutral", "talk", "happy", "sad", "angry", "shock", "thinking"]
-EXTRA = ["walk_1", "walk_2", "run_1", "run_2"]
-KNOWN = set(EMOTIONS + EXTRA)
-EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+      - name: Install Pillow
+        run: pip install pillow
 
+      - name: Unzip any uploaded ZIPs in raw/
+        run: |
+          mkdir -p raw
+          shopt -s nullglob
+          for z in raw/*.zip; do unzip -oq "$z" -d raw && rm "$z"; done
 
-# ------------------------------------------------------------------ تقسيم أسماء الملفات
-def discover(raw: Path) -> dict[str, dict[str, Path]]:
-    chars: dict[str, dict[str, Path]] = {}
+      - name: Process characters
+        env:
+          TOL: ${{ inputs.tol || '40' }}
+          HOLES: ${{ inputs.holes || 'false' }}
+          SIZE: ${{ inputs.size || '500x860' }}
+          COLORS: ${{ inputs.colors || '256' }}
+        run: |
+          FLAGS=""
+          if [ "$HOLES" = "true" ]; then FLAGS="--holes"; fi
+          python tools/prep_characters.py raw -o assets/characters --bg-out assets/backgrounds \
+            --tol "$TOL" --size "$SIZE" --colors "$COLORS" $FLAGS | tee prep.log
+          { echo '```'; cat prep.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          du -sh assets/characters assets/backgrounds | tee -a "$GITHUB_STEP_SUMMARY"
 
-    def add(name: str, pose: str, p: Path) -> None:
-        name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")
-        if name and pose in KNOWN:
-            chars.setdefault(name, {})[pose] = p
-
-    for p in sorted(raw.rglob("*")):
-        if p.suffix.lower() not in EXTS or not p.is_file():
-            continue
-        stem = p.stem.lower()
-        if p.parent != raw and stem in KNOWN:      # <char>/<pose>.png (أي عمق مجلدات)
-            add(p.parent.name, stem, p)
-            continue
-        for pose in sorted(KNOWN, key=len, reverse=True):   # <char>_<pose>.png
-            if stem.endswith("_" + pose):
-                add(stem[: -(len(pose) + 1)], pose, p)
-                break
-    return chars
-
-
-# ------------------------------------------------------------------ إزالة الخلفية
-def _border_color(rgb: Image.Image) -> tuple[int, int, int]:
-    w, h = rgb.size
-    pts = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2)]
-    px = [rgb.getpixel(p) for p in pts]
-    return tuple(sorted(c[i] for c in px)[len(px) // 2] for i in range(3))  # type: ignore[return-value]
-
-
-def _has_real_alpha(img: Image.Image) -> bool:
-    if img.mode != "RGBA":
-        return False
-    a = img.getchannel("A")
-    lo, _ = a.getextrema()
-    if lo > 200:
-        return False
-    # شفاف فعلاً في الأركان؟
-    w, h = img.size
-    return all(a.getpixel(p) < 40 for p in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)])
-
-
-def remove_bg(img: Image.Image, tol: int, holes: bool, use_rembg: bool) -> Image.Image:
-    if _has_real_alpha(img):
-        return img.convert("RGBA")
-    rgb = img.convert("RGB")
-
-    if use_rembg:
-        try:
-            from rembg import remove  # type: ignore
-            return remove(rgb).convert("RGBA")
-        except Exception as e:  # noqa: BLE001
-            print(f"   ! rembg فشل ({e}) — هكمّل بالطريقة العادية")
-
-    bg = _border_color(rgb)
-    marker = next(m for m in [(255, 0, 255), (0, 255, 255), (255, 255, 0), (0, 0, 0)]
-                  if sum(abs(m[i] - bg[i]) for i in range(3)) > 150)
-    flooded = rgb.copy()
-    w, h = rgb.size
-    step = max(8, min(w, h) // 40)
-    seeds = [(x, 0) for x in range(0, w, step)] + [(x, h - 1) for x in range(0, w, step)] \
-        + [(0, y) for y in range(0, h, step)] + [(w - 1, y) for y in range(0, h, step)]
-    for s in seeds:
-        c = flooded.getpixel(s)
-        if c == marker:
-            continue
-        if sum(abs(c[i] - bg[i]) for i in range(3)) <= tol * 3:
-            ImageDraw.floodfill(flooded, s, marker, thresh=tol)
-    bg_mask = ImageChops.difference(flooded, rgb).convert("L").point(lambda v: 255 if v > 0 else 0)
-
-    if holes:  # أي بكسل قريب جداً من لون الخلفية حتى لو محبوس
-        near = ImageChops.difference(rgb, Image.new("RGB", rgb.size, bg)).convert("L").point(
-            lambda v, t=tol: 255 if v < t // 2 else 0)
-        bg_mask = ImageChops.lighter(bg_mask, near)
-
-    alpha = ImageChops.invert(bg_mask)
-    alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.8))  # شيل الهالة + حواف ناعمة
-    alpha = alpha.point(lambda v: 0 if v < 24 else (255 if v > 232 else v))
-
-    out = rgb.convert("RGBA")
-    out.putalpha(alpha)
-
-    # شيل تسرّب الأخضر على الحواف (green-screen despill)
-    if bg[1] > bg[0] + 40 and bg[1] > bg[2] + 40:
-        r, g, b = out.split()[:3]
-        cap = ImageChops.lighter(r, b)
-        g2 = ImageChops.darker(g, cap.point(lambda v: min(255, v + 12)))
-        edge = ImageChops.subtract(alpha.filter(ImageFilter.MaxFilter(5)), alpha.filter(ImageFilter.MinFilter(5)))
-        edge = edge.point(lambda v: 255 if v > 0 else 0).filter(ImageFilter.MaxFilter(3))
-        g = Image.composite(g2, g, edge)
-        out = Image.merge("RGBA", (r, g, b, alpha))
-    return out
-
-
-def alpha_bbox(img: Image.Image):
-    return img.getchannel("A").point(lambda v: 255 if v > 10 else 0).getbbox()
-
-
-# ------------------------------------------------------------------ تجهيز شخصية
-def process_character(name: str, poses: dict[str, Path], out_root: Path, size: tuple[int, int],
-                      tol: int, holes: bool, use_rembg: bool, colors: int) -> int:
-    W, H = size
-    margin_x, margin_top, margin_bottom = int(W * 0.04), int(H * 0.03), int(H * 0.012)
-    cut: dict[str, Image.Image] = {}
-    for pose, p in poses.items():
-        img = remove_bg(Image.open(p), tol, holes, use_rembg)
-        bb = alpha_bbox(img)
-        if not bb:
-            print(f"   ! {name}/{pose}: ما لقيتش شخصية بعد إزالة الخلفية — اتخطّت")
-            continue
-        cut[pose] = img.crop(bb)
-    if not cut:
-        return 0
-    if "neutral" not in cut:
-        print(f"   ! {name}: مفيش neutral — البوت بيعتمد عليها كبديل. ضيفها.")
-
-    # مقياس موحّد لكل التعبيرات بحيث الكل يدخل في الكانفس
-    def fit(im: Image.Image) -> float:
-        return min((W - 2 * margin_x) / im.width, (H - margin_top - margin_bottom) / im.height)
-
-    scales = {k: fit(v) for k, v in cut.items()}
-    ref = "neutral" if "neutral" in cut else next(iter(cut))
-    s = min(scales.values())
-    if s < scales[ref] * 0.85:
-        worst = min(scales, key=scales.get)  # type: ignore[arg-type]
-        print(f"   ! {name}: تعبير '{worst}' عريض/طويل جداً فصغّر الشخصية كلها {100 - int(s / scales[ref] * 100)}% — "
-              f"الأفضل تعيد توليده بدراع أقرب للجسم")
-
-    out_dir = out_root / name
-    out_dir.mkdir(parents=True, exist_ok=True)
-    total = 0
-    for pose, im in cut.items():
-        w, h = max(1, round(im.width * s)), max(1, round(im.height * s))
-        small = im.resize((w, h), Image.Resampling.LANCZOS)
-        canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        canvas.alpha_composite(small, ((W - w) // 2, H - margin_bottom - h))
-        dest = out_dir / f"{pose}.png"
-        if colors and colors <= 256:
-            q = canvas.quantize(colors=colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-            q.save(dest, optimize=True)
-        else:
-            canvas.save(dest, optimize=True)
-        total += dest.stat().st_size
-    return total
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description="تجهيز صور الشخصيات للبوت")
-    ap.add_argument("raw", type=Path, help="مجلد الصور الخام")
-    ap.add_argument("-o", "--out", type=Path, default=Path("out_characters"))
-    ap.add_argument("--size", default="500x860")
-    ap.add_argument("--tol", type=int, default=40)
-    ap.add_argument("--holes", action="store_true")
-    ap.add_argument("--rembg", action="store_true")
-    ap.add_argument("--colors", type=int, default=256, help="0 = بدون ضغط ألوان")
-    a = ap.parse_args()
-
-    m = re.fullmatch(r"(\d+)x(\d+)", a.size)
-    if not m:
-        print("--size لازم يكون زي 500x860")
-        return 2
-    size = (int(m[1]), int(m[2]))
-
-    chars = discover(a.raw)
-    if not chars:
-        print("مفيش صور بأسماء صح. راجع شكل المجلد في أول الملف.")
-        return 1
-
-    grand = 0
-    for name, poses in sorted(chars.items()):
-        miss = [e for e in EMOTIONS if e not in poses]
-        print(f"- {name}: {len(poses)} صورة" + (f"  (ناقص: {', '.join(miss)} → هيبدّلها neutral)" if miss else ""))
-        grand += process_character(name, poses, a.out, size, a.tol, a.holes, a.rembg, a.colors)
-    print(f"\nتم: {len(chars)} شخصية → {a.out}  |  الحجم الكلي {grand / 1e6:.1f} MB")
-    print("المساحة المتاحة على السيرفر 512MB (مستخدم ~179MB). خلّي الإضافة أقل من ~150MB.")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+      - name: Commit results and clean raw/
+        run: |
+          find raw -type f ! -name .gitkeep -delete
+          touch raw/.gitkeep
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A assets/characters assets/backgrounds raw
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "Prep characters (auto) [skip ci]"
+          git push
