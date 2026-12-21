@@ -5,11 +5,25 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from telegram.ext import CallbackQueryHandler
 
-from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, mark_job_phase, register
+from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, mark_job_phase, register, youtube_retry_cmd
 from storage.telegram_vault import TelegramVaultManager
 from engine.tg_stream import reply_media
 
 jobs = JobManager()
+
+
+async def youtube_retry_guarded(update, context):
+    if jobs.busy or jobs.youtube_retry_busy:
+        await update.effective_message.reply_text(
+            "⚠️ فيه عملية فيديو شغالة حاليًا. انتظر لحد ما تخلص قبل إعادة الرفع."
+        )
+        return
+
+    jobs.youtube_retry_busy = True
+    try:
+        await youtube_retry_cmd(update, context)
+    finally:
+        jobs.youtube_retry_busy = False
 
 
 async def safe_answer(q, *args, **kwargs) -> None:
@@ -108,7 +122,7 @@ async def continue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_admin(update):
         await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
-    if jobs.busy:
+    if jobs.busy or jobs.youtube_retry_busy:
         await update.effective_message.reply_text("⏳ فيه فيديو شغال دلوقتي.")
         return
     st = load_job_state()
@@ -127,7 +141,7 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_admin(update):
         await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
-    if jobs.busy:
+    if jobs.busy or jobs.youtube_retry_busy:
         await update.effective_message.reply_text("⏳ فيه فيديو شغال دلوقتي، استنى لما يخلص.")
         return
     import asyncio
@@ -263,7 +277,7 @@ async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_admin(update):
         await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
-    if jobs.busy:
+    if jobs.busy or jobs.youtube_retry_busy:
         await update.effective_message.reply_text("⏳ فيه فيديو بيتنتج دلوقتي، استنى لما يخلص (الضغط أوتوماتيك في آخره).")
         return
     import asyncio
@@ -297,6 +311,7 @@ def main() -> None:
     app.add_handler(CommandHandler("compress", compress_cmd))
     app.add_handler(CommandHandler("continue", continue_cmd))
     app.add_handler(CommandHandler("sendlast", sendlast_cmd))
+    app.add_handler(CommandHandler("youtube_retry", youtube_retry_guarded))
     app.add_handler(CallbackQueryHandler(on_recover_button, pattern="^do_(continue|sendlast)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, index_upload), group=2)  # group مختلف (2) عشان ما يبلعش رفع الأصول (group=1)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول

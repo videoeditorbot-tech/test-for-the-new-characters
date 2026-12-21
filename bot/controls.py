@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -43,6 +44,30 @@ from engine.compress import compress_video
 JOB_STATE = Path("temp") / "job_state.json"
 
 
+YOUTUBE_UPLOAD_STATE = (
+    Path(__file__).resolve().parents[1]
+    / "youtube_data"
+    / "upload_state.json"
+)
+
+
+def read_youtube_upload_state() -> dict:
+    if not YOUTUBE_UPLOAD_STATE.exists():
+        return {"episodes": {}}
+
+    data = json.loads(YOUTUBE_UPLOAD_STATE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("episodes"), dict):
+        raise RuntimeError("YouTube upload state file has an invalid format.")
+    return data
+
+
+def write_youtube_upload_state(data: dict) -> None:
+    YOUTUBE_UPLOAD_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = YOUTUBE_UPLOAD_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, YOUTUBE_UPLOAD_STATE)
+
+
 async def safe_answer(q, *args, **kwargs) -> None:
     """q.answer من غير ما يوقف الـ handler لو الضغطة قديمة (Query is too old بعد restart)."""
     try:
@@ -51,28 +76,159 @@ async def safe_answer(q, *args, **kwargs) -> None:
         pass
 
 
-def save_job_state(chat_id: int, topic: str, kwargs: dict, auto_resumes: int | None = None) -> None:
-    """auto_resumes: عدد مرات الاستكمال التلقائي بعد restart (None = احتفظ بالقديم لو ده استكمال، وصفّره لو حلقة جديدة).
-    بيحافظ على مفتاح phase لنفس الحلقة (uploading/sent) عشان حماية اللفة اللانهائية ما تتمسحش."""
+async def youtube_retry_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """إعادة محاولة حلقة محفوظة بحالة prepared فقط."""
+    message = update.effective_message
+    if not is_admin(update):
+        await message.reply_text("⛔ الأمر متاح للمسؤول فقط.")
+        return
+
+    if not update.effective_chat:
+        return
+
     try:
-        prev = {}
-        try:
-            prev = json.loads(JOB_STATE.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            pass
-        if auto_resumes is None:
-            auto_resumes = int(prev.get("auto_resumes", 0)) if kwargs.get("resume") else 0
-        same_episode = prev.get("topic") == topic
-        JOB_STATE.parent.mkdir(parents=True, exist_ok=True)
-        safe = {k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool)) and k != "resume"}
-        data = {"chat_id": chat_id, "topic": topic, "kwargs": safe, "auto_resumes": auto_resumes}
-        if prev.get("phase") and same_episode and (kwargs.get("resume") or auto_resumes):
-            data["phase"] = prev["phase"]
-        tmp = JOB_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, JOB_STATE)
-    except Exception:  # noqa: BLE001
+        ledger = read_youtube_upload_state()
+        episodes = ledger["episodes"]
+        chat_id = update.effective_chat.id
+
+        if context.args:
+            if len(context.args) != 1:
+                await message.reply_text("استخدم: /youtube_retry أو /youtube_retry EPISODE_ID")
+                return
+            episode_id = context.args[0].strip()
+            entry = episodes.get(episode_id)
+            if not entry or entry.get("chat_id") != chat_id:
+                await message.reply_text("لم أجد هذه الحلقة ضمن سجلات محادثتك.")
+                return
+        else:
+            candidates = [
+                (key, value)
+                for key, value in episodes.items()
+                if value.get("chat_id") == chat_id
+                and value.get("status") == "prepared"
+            ]
+            if len(candidates) == 0:
+                await message.reply_text("لا توجد حلقة بحالة prepared جاهزة لإعادة المحاولة.")
+                return
+            if len(candidates) > 1:
+                ids = "\n".join(key for key, _ in candidates)
+                await message.reply_text(
+                    "وجدت أكثر من حلقة جاهزة. حدّد واحدة بالأمر:\n"
+                    "/youtube_retry EPISODE_ID\n\n" + ids
+                )
+                return
+            episode_id, entry = candidates[0]
+
+        status = entry.get("status")
+        if status == "uploaded":
+            await message.reply_text(
+                "ℹ️ الحلقة مرفوعة بالفعل، لن أكررها.\n" + entry.get("url", "")
+            )
+            return
+        if status == "pending":
+            await message.reply_text(
+                "⚠️ حالة الرفع pending وغير مؤكدة. راجع YouTube Studio أولًا؛ "
+                "لن أعيد الرفع لتجنب التكرار."
+            )
+            return
+        if status != "prepared":
+            await message.reply_text("الحالة الحالية لا تسمح بإعادة المحاولة.")
+            return
+
+        video_path = Path(entry.get("video_path", ""))
+        thumb_value = entry.get("thumbnail_path")
+        thumb_path = Path(thumb_value) if thumb_value else None
+
+        if not video_path.is_file():
+            await message.reply_text("ملف الفيديو المحفوظ غير موجود؛ لم أبدأ الرفع.")
+            return
+        if thumb_path and not thumb_path.is_file():
+            thumb_path = None
+
+        # نسجل pending قبل الاتصال؛ لا نعيد المحاولة تلقائيًا بعد انقطاع غير مؤكد.
+        entry["status"] = "pending"
+        entry["started_at"] = time.time()
+        write_youtube_upload_state(ledger)
+
+        def _retry_upload():
+            from youtube_uploader import upload_video
+            return upload_video(
+                video_path=str(video_path),
+                title=entry.get("title") or entry.get("topic") or "Fruits Stories",
+                description=entry.get(
+                    "description", "A new episode from Fruits Stories."
+                ),
+                thumbnail_path=str(thumb_path) if thumb_path else None,
+                privacy_status="private",
+            )
+
+        result = await asyncio.get_running_loop().run_in_executor(
+            None, _retry_upload
+        )
+
+        entry.update({
+            "status": "uploaded",
+            "video_id": result["video_id"],
+            "url": result["url"],
+            "privacy_status": "private",
+            "uploaded_at": time.time(),
+        })
+        write_youtube_upload_state(ledger)
+
+        reply = "✅ تم رفع الحلقة على YouTube بوضع Private.\n" + result["url"]
+        if result.get("thumbnail_error"):
+            reply += "\n⚠️ الفيديو اترفع لكن الصورة المصغّرة لم تُرفع: " + result["thumbnail_error"]
+        await message.reply_text(reply)
+
+    except Exception as exc:
+        await message.reply_text(
+            "⚠️ لم أتمكن من تأكيد نتيجة الرفع. الحالة تظل pending لمنع التكرار. "
+            "راجع YouTube Studio قبل أي إجراء آخر.\n"
+            + str(exc)[:180]
+        )
+
+
+def save_job_state(chat_id: int, topic: str, kwargs: dict, auto_resumes: int | None = None) -> None:
+    """يحافظ على هوية الحلقة عند الاستكمال ويولّد هوية جديدة للحلقة الجديدة."""
+    prev = {}
+    try:
+        prev = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         pass
+    except Exception:
+        prev = {}
+
+    continuing = bool(kwargs.get("resume")) and prev.get("topic") == topic
+    episode_id = (
+        prev.get("episode_id")
+        if continuing and prev.get("episode_id")
+        else uuid.uuid4().hex
+    )
+
+    if auto_resumes is None:
+        auto_resumes = int(prev.get("auto_resumes", 0)) if continuing else 0
+
+    safe = {
+        k: v for k, v in kwargs.items()
+        if isinstance(v, (str, int, float, bool)) and k != "resume"
+    }
+    data = {
+        "chat_id": chat_id,
+        "topic": topic,
+        "kwargs": safe,
+        "auto_resumes": auto_resumes,
+        "episode_id": episode_id,
+    }
+
+    if prev.get("phase") and continuing:
+        data["phase"] = prev["phase"]
+
+    JOB_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = JOB_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, JOB_STATE)
 
 
 def load_job_state() -> dict | None:
@@ -157,10 +313,12 @@ class JobManager:
         self.pause_event = threading.Event()
         self.topic = ""
         self.started = 0.0
+        self.starting = False
+        self.youtube_retry_busy = False
 
     @property
     def busy(self) -> bool:
-        return self.task is not None and not self.task.done()
+        return self.starting or (self.task is not None and not self.task.done())
 
     @property
     def paused(self) -> bool:
@@ -170,18 +328,28 @@ class JobManager:
         return RESUME_KB if self.paused else PAUSE_KB
 
     async def start(self, update: Update, topic: str, vault=None, **pipeline_kwargs):
-        if self.busy:
-            await update.effective_message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=self._kb())
+        if self.busy or self.youtube_retry_busy:
+            await update.effective_message.reply_text(
+                "⏳ فيه عملية فيديو أو إعادة رفع شغالة حاليًا. انتظر لحد ما تخلص."
+            )
             return
-        self.topic, self.started = topic, time.monotonic()
-        if update.effective_chat:
-            save_job_state(update.effective_chat.id, topic, pipeline_kwargs)
-        self.cancel_event = threading.Event()
-        self.pause_event = threading.Event()
-        status = await update.effective_message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb())
-        self.task = asyncio.create_task(
-            self._runner(update, status, topic, vault, pipeline_kwargs), name="video_job"
-        )
+
+        self.starting = True
+        try:
+            self.topic, self.started = topic, time.monotonic()
+            if update.effective_chat:
+                save_job_state(update.effective_chat.id, topic, pipeline_kwargs)
+            self.cancel_event = threading.Event()
+            self.pause_event = threading.Event()
+            status = await update.effective_message.reply_text(
+                f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb()
+            )
+            self.task = asyncio.create_task(
+                self._runner(update, status, topic, vault, pipeline_kwargs),
+                name="video_job",
+            )
+        finally:
+            self.starting = False
 
     async def _runner(self, update, status, topic, vault, kwargs):
         last = {"text": ""}
@@ -223,7 +391,63 @@ class JobManager:
                         pass
                     await asyncio.sleep(delay)
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
-            mark_job_phase("uploading")  # لو السيرفر وقع من هنا لحد الإرسال: ما نعيدش الحلقة تلقائياً (لفة لا نهائية)
+            mark_job_phase("uploading")
+
+            # احفظ نسخة مستقلة ليوتيوب قبل تنظيف ملفات تيليجرام
+            youtube_archive_video = None
+            youtube_archive_thumb = None
+            try:
+                import shutil
+                archive_dir = Path(__file__).resolve().parents[1] / "youtube_data" / "archive"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+
+                # اقرأ هوية الحلقة قبل إنشاء أسماء ملفات الأرشيف.
+                job_data = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+                episode_id = job_data.get("episode_id")
+                if not episode_id:
+                    raise RuntimeError("Missing episode ID; archive was not registered.")
+
+                source_video = Path(result["final_video_path"])
+                if not source_video.is_file():
+                    raise FileNotFoundError("Final video is missing.")
+
+                youtube_archive_video = archive_dir / f"episode_{episode_id}.mp4"
+                shutil.copy2(source_video, youtube_archive_video)
+
+                source_thumb = Path(result.get("thumbnail_path") or "")
+                if source_thumb.is_file():
+                    youtube_archive_thumb = archive_dir / f"thumbnail_{episode_id}{source_thumb.suffix}"
+                    shutil.copy2(source_thumb, youtube_archive_thumb)
+
+                # سجّل النسخة فور حفظها، حتى لا تضيع بعد Restart.
+                ledger = read_youtube_upload_state()
+                episodes = ledger["episodes"]
+                previous = episodes.get(episode_id, {})
+
+                if previous.get("status") not in ("uploaded", "pending"):
+                    episodes[episode_id] = {
+                        "status": "prepared",
+                        "chat_id": update.effective_chat.id,
+                        "topic": job_data.get("topic", ""),
+                        "title": result["title"],
+                        "description": "A new episode from Fruits Stories.",
+                        "video_path": str(youtube_archive_video),
+                        "thumbnail_path": (
+                            str(youtube_archive_thumb)
+                            if youtube_archive_thumb else None
+                        ),
+                        "created_at": time.time(),
+                    }
+                    write_youtube_upload_state(ledger)
+
+            except Exception as e:
+                youtube_archive_video = None
+                await update.effective_message.reply_text(
+                    f"⚠️ تعذّر تجهيز نسخة YouTube: {str(e)[:180]}\n"
+                    "إرسال Telegram سيستمر بشكل طبيعي."
+                )
+
+  # لو السيرفر وقع من هنا لحد الإرسال: ما نعيدش الحلقة تلقائياً (لفة لا نهائية)
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
             small = Path(result["small_path"]) if result.get("small_path") else None
             recs = result.get("vault_records") or []
@@ -272,13 +496,111 @@ class JobManager:
                     await reply_media(update.effective_message, file_id=None, path=thumb, kind="photo", caption=cap[:1000])
                 except Exception as e:  # noqa: BLE001
                     await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الصورة المصغّرة: {str(e)[:120]}")
+
+            # ارفع النسخة المستقلة بعد إرسال Telegram مع حماية من تكرار الحلقة
+            if youtube_archive_video:
+                try:
+                    try:
+                        job_state = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+                    except Exception:
+                        job_state = {}
+                    episode_id = job_state.get("episode_id")
+                    if not episode_id:
+                        raise RuntimeError(
+                            "Missing episode ID; refusing an unsafe YouTube upload."
+                        )
+
+                    ledger = read_youtube_upload_state()
+                    episodes = ledger["episodes"]
+                    previous = episodes.get(episode_id, {})
+                    previous_status = previous.get("status")
+
+                    if previous_status == "uploaded":
+                        message = (
+                            "ℹ️ الحلقة دي مسجلة بالفعل على YouTube. "
+                            "لم أرفع نسخة جديدة.\n"
+                            + previous.get("url", "")
+                        )
+                        await update.effective_message.reply_text(message)
+
+                    elif previous_status == "pending":
+                        await update.effective_message.reply_text(
+                            "⚠️ فيه محاولة رفع سابقة نتيجتها غير مؤكدة.\n"
+                            "منعت إعادة الرفع لتجنب تكرار الفيديو. "
+                            "راجع YouTube Studio أولًا، ولا تبدأ محاولة جديدة "
+                            "قبل التأكد من حالة الحلقة."
+                        )
+
+                    else:
+                        # نسجل المحاولة قبل الاتصال بـ YouTube.
+                        # لو البرنامج توقف أثناء الرفع، تظل الحالة pending.
+                        episodes[episode_id] = {
+                            **previous,
+                            "status": "pending",
+                            "video_path": str(youtube_archive_video),
+                            "title": result["title"],
+                            "description": "A new episode from Fruits Stories.",
+                            "thumbnail_path": (
+                                str(youtube_archive_thumb)
+                                if youtube_archive_thumb else None
+                            ),
+                            "started_at": time.time(),
+                        }
+                        write_youtube_upload_state(ledger)
+
+                        def _upload_to_youtube():
+                            from youtube_uploader import upload_video
+                            return upload_video(
+                                video_path=str(youtube_archive_video),
+                                title=result["title"],
+                                description="A new episode from Fruits Stories.",
+                                thumbnail_path=(
+                                    str(youtube_archive_thumb)
+                                    if youtube_archive_thumb else None
+                                ),
+                                privacy_status="private",
+                            )
+
+                        upload_result = await asyncio.get_running_loop().run_in_executor(
+                            None, _upload_to_youtube
+                        )
+
+                        episodes[episode_id] = {
+                            **episodes.get(episode_id, {}),
+                            "status": "uploaded",
+                            "video_id": upload_result["video_id"],
+                            "url": upload_result["url"],
+                            "privacy_status": "private",
+                            "uploaded_at": time.time(),
+                        }
+                        write_youtube_upload_state(ledger)
+
+                        message = (
+                            "✅ تم رفع الحلقة على YouTube بوضع Private.\n"
+                            + upload_result["url"]
+                        )
+                        if upload_result.get("thumbnail_error"):
+                            message += (
+                                "\n⚠️ الفيديو اترفع، لكن الصورة المصغّرة لم تُرفع: "
+                                + upload_result["thumbnail_error"]
+                            )
+                        await update.effective_message.reply_text(message)
+
+                except Exception as e:
+                    await update.effective_message.reply_text(
+                        f"⚠️ لم أتمكن من تأكيد اكتمال رفع YouTube: {str(e)[:200]}\n"
+                        "لم أكرر محاولة الرفع تلقائيًا. راجع YouTube Studio "
+                        "قبل أي محاولة أخرى. نسخة الفيديو محفوظة في "
+                        "youtube_data/archive."
+                    )
+
             if len(parts) > 1 and sent:
                 await update.effective_message.reply_text(
                     "🧩 الأجزاء بالجودة الأصلية (حد تليجرام 50MB)، والنسخة المضغوطة فيديو واحد كامل. لدمج الأجزاء بدون فقد جودة:\n"
                     "ffmpeg -f concat -safe 0 -i list.txt -c copy full.mp4\n"
                     "(list.txt فيه سطر `file 'اسم_الجزء.mp4'` لكل جزء بالترتيب)")
             # امسح النسخة المحلية بس لو اتبعتت أو اتحفظت في المخزن
-            if sent == len(parts) or result.get("vault_record"):
+            if sent == len(parts):
                 clear_job_state()  # خلصت وانبعتت: مفيش حاجة تتكمّل
                 for part in parts:
                     part.unlink(missing_ok=True)

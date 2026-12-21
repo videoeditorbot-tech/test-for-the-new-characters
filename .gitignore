@@ -11,3 +11,11 @@ temp/
 *.pem
 *.key
 credentials*.json
+client_secrets.json
+token.json
+youtube_token.json
+youtube_data/
+
+# Local safety backups
+*.before_youtube_retry
+bot/controls.py.before_final_safety
