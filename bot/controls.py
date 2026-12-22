@@ -68,6 +68,9 @@ def write_youtube_upload_state(data: dict) -> None:
     os.replace(tmp, YOUTUBE_UPLOAD_STATE)
 
 
+YOUTUBE_TOKEN = Path(__file__).resolve().parents[1] / "youtube_token.json"
+
+
 async def safe_answer(q, *args, **kwargs) -> None:
     """q.answer من غير ما يوقف الـ handler لو الضغطة قديمة (Query is too old بعد restart)."""
     try:
@@ -147,6 +150,10 @@ async def youtube_retry_cmd(
         if thumb_path and not thumb_path.is_file():
             thumb_path = None
 
+        if not YOUTUBE_TOKEN.is_file():
+            await message.reply_text("⚠️ ملف youtube_token.json مش موجود. ارفعه وبعدين ابعت /youtube_retry")
+            return
+
         # نسجل pending قبل الاتصال؛ لا نعيد المحاولة تلقائيًا بعد انقطاع غير مؤكد.
         entry["status"] = "pending"
         entry["started_at"] = time.time()
@@ -176,13 +183,19 @@ async def youtube_retry_cmd(
             "uploaded_at": time.time(),
         })
         write_youtube_upload_state(ledger)
+        video_path.unlink(missing_ok=True)  # اترفع خلاص: وفّر المساحة
 
-        reply = "✅ تم رفع الحلقة على YouTube بوضع Private.\n" + result["url"]
+        reply = f"✅ اترفعت واتجدولت: {result['publish_local']} بتوقيت مصر\n{result['url']}"
         if result.get("thumbnail_error"):
             reply += "\n⚠️ الفيديو اترفع لكن الصورة المصغّرة لم تُرفع: " + result["thumbnail_error"]
         await message.reply_text(reply)
 
     except Exception as exc:
+        if type(exc).__name__ == "UploadNotStarted":
+            entry["status"] = "prepared"
+            write_youtube_upload_state(ledger)
+            await message.reply_text(f"⚠️ الرفع مبدأش: {str(exc)[:180]}\nصلّح المشكلة وابعت /youtube_retry")
+            return
         await message.reply_text(
             "⚠️ لم أتمكن من تأكيد نتيجة الرفع. الحالة تظل pending لمنع التكرار. "
             "راجع YouTube Studio قبل أي إجراء آخر.\n"
@@ -412,7 +425,11 @@ class JobManager:
                     raise FileNotFoundError("Final video is missing.")
 
                 youtube_archive_video = archive_dir / f"episode_{episode_id}.mp4"
-                shutil.copy2(source_video, youtube_archive_video)
+                youtube_archive_video.unlink(missing_ok=True)
+                try:
+                    os.link(source_video, youtube_archive_video)  # من غير ما ياخد مساحة إضافية
+                except OSError:
+                    shutil.copy2(source_video, youtube_archive_video)
 
                 source_thumb = Path(result.get("thumbnail_path") or "")
                 if source_thumb.is_file():
@@ -531,6 +548,12 @@ class JobManager:
                             "قبل التأكد من حالة الحلقة."
                         )
 
+                    elif not YOUTUBE_TOKEN.is_file():
+                        await update.effective_message.reply_text(
+                            "⚠️ ملف youtube_token.json مش موجود، فمبدأتش الرفع.\n"
+                            "ارفعه وبعدين ابعت /youtube_retry"
+                        )
+
                     else:
                         # نسجل المحاولة قبل الاتصال بـ YouTube.
                         # لو البرنامج توقف أثناء الرفع، تظل الحالة pending.
@@ -574,9 +597,10 @@ class JobManager:
                             "uploaded_at": time.time(),
                         }
                         write_youtube_upload_state(ledger)
+                        youtube_archive_video.unlink(missing_ok=True)  # اترفع خلاص: وفّر المساحة
 
                         message = (
-                            "✅ تم رفع الحلقة على YouTube بوضع Private.\n"
+                            f"✅ اترفعت واتجدولت: {upload_result['publish_local']} بتوقيت مصر\n"
                             + upload_result["url"]
                         )
                         if upload_result.get("thumbnail_error"):
@@ -587,7 +611,14 @@ class JobManager:
                         await update.effective_message.reply_text(message)
 
                 except Exception as e:
-                    await update.effective_message.reply_text(
+                    if type(e).__name__ == "UploadNotStarted":
+                        episodes[episode_id]["status"] = "prepared"
+                        write_youtube_upload_state(ledger)
+                        await update.effective_message.reply_text(
+                            f"⚠️ الرفع مبدأش: {str(e)[:180]}\nصلّح المشكلة وابعت /youtube_retry"
+                        )
+                    else:
+                        await update.effective_message.reply_text(
                         f"⚠️ لم أتمكن من تأكيد اكتمال رفع YouTube: {str(e)[:200]}\n"
                         "لم أكرر محاولة الرفع تلقائيًا. راجع YouTube Studio "
                         "قبل أي محاولة أخرى. نسخة الفيديو محفوظة في "
