@@ -1,6 +1,8 @@
 import os
 import time
 import httplib2
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -17,6 +19,27 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
+
+
+class UploadNotStarted(RuntimeError):
+    """فشل قبل ما الرفع يبدأ: آمن نعيد المحاولة."""
+
+
+HASHTAGS = "#cartoon #animation #stories"
+TAGS = ["cartoon", "animation", "stories", "كرتون", "قصص", "رسوم متحركة"]
+
+
+PUBLISH_HOUR = 14  # 2 الظهر بتوقيت مصر
+
+
+def next_publish_time(now=None):
+    """أقرب ميعاد 2 الظهر بتوقيت القاهرة (بيراعي التوقيت الصيفي)."""
+    cairo = ZoneInfo("Africa/Cairo")
+    now = now or datetime.now(cairo)
+    slot = now.astimezone(cairo).replace(hour=PUBLISH_HOUR, minute=0, second=0, microsecond=0)
+    if slot <= now + timedelta(minutes=15):
+        slot += timedelta(days=1)
+    return slot
 
 
 def get_youtube_service():
@@ -62,7 +85,7 @@ def upload_video(
     title,
     description="",
     thumbnail_path=None,
-    category_id="22",
+    category_id="1",  # Film & Animation
     privacy_status="private",
     publish_at=None,
 ):
@@ -77,21 +100,31 @@ def upload_video(
     if publish_at and privacy_status != "private":
         raise ValueError("Scheduled videos must be private.")
 
-    youtube = get_youtube_service()
+    try:
+        youtube = get_youtube_service()
+    except Exception as exc:
+        raise UploadNotStarted(str(exc)) from exc
+
+    # يوتيوب بيرفض < و > في العنوان والوصف
+    title = title.replace("<", "").replace(">", "").strip() or "حلقة جديدة"
+    description = f"{title}\n\n{description}\n\n{HASHTAGS}".replace("<", "").replace(">", "")
 
     body = {
         "snippet": {
             "title": title[:100],
             "description": description,
             "categoryId": category_id,
+            "tags": TAGS,
         },
         "status": {
             "privacyStatus": privacy_status,
+            "selfDeclaredMadeForKids": False,
         },
     }
 
-    if publish_at:
-        body["status"]["publishAt"] = publish_at
+    slot = next_publish_time()
+    publish_at = publish_at or slot.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    body["status"]["publishAt"] = publish_at
 
     media = MediaFileUpload(
         str(video_path),
@@ -172,5 +205,8 @@ def upload_video(
         "video_id": video_id,
         "url": f"https://www.youtube.com/watch?v={video_id}",
         "privacy_status": privacy_status,
+        "publish_at": publish_at,
+        "publish_local": datetime.fromisoformat(publish_at.replace("Z", "+00:00"))
+        .astimezone(ZoneInfo("Africa/Cairo")).strftime("%Y-%m-%d %H:%M"),
         "thumbnail_error": thumbnail_error,
     }
