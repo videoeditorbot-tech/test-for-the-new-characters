@@ -299,12 +299,25 @@ async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text("🗜️ نتيجة الضغط:\n" + "\n".join(lines))
 
 
+_daily_task = None
+
+
+async def post_init(app):
+    global _daily_task
+    await on_startup(app)
+    if os.getenv("DAILY_AUTO", "false").lower() == "true":
+        import asyncio
+        from pipeline.daily import daily_loop
+        chat_id = int(os.environ["DAILY_CHAT_ID"])
+        _daily_task = asyncio.create_task(daily_loop(app, jobs, chat_id))
+
+
 def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN غير مضبوط.")
 
-    app = Application.builder().token(token).post_init(on_startup).build()
+    app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
