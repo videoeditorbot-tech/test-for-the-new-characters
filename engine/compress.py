@@ -34,17 +34,17 @@ def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARG
     بيحسب البت-ريت من المدة، وبينزّل الدقة لو الفيديو طويل جداً، وبيعيد المحاولة لو لسه كبير.
     لو الضغط ما نفعش بيسيب الأصلي زي ما هو. بيرجّع المسار.
     """
-    if dest:  # نسخة مضغوطة جنب الأصلي: الأصلي ما يتلمسش
-        import shutil
-        shutil.copy2(src, dest)
-        src = dest
     p = Path(src)
+    out = Path(dest) if dest else p  # مع dest الأصلي ما يتلمسش
     limit = limit_mb * 1024 * 1024
     if not p.exists() or p.stat().st_size <= limit:
-        return str(p)
+        if dest and p.exists():
+            import shutil
+            shutil.copy2(p, out)
+        return str(out)
 
     duration, src_h = _probe(str(p))
-    tmp = p.with_name(p.stem + ".cmp.mp4")
+    tmp = out.with_name(out.stem + ".cmp.mp4")
     total_kbps = target_mb * 8 * 1024 * 1024 / 1000 / max(duration, 1.0)
     vb = total_kbps - AUDIO_KBPS
     best: Path | None = None
@@ -69,7 +69,9 @@ def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARG
         vb *= (target_mb * 1024 * 1024 / size) * 0.95  # لسه كبير: قلّل البت-ريت وعيد
 
     if best and best.exists() and best.stat().st_size < p.stat().st_size:
-        os.replace(best, p)
+        os.replace(best, out)
     else:
         tmp.unlink(missing_ok=True)
-    return str(p)
+        if dest:
+            raise RuntimeError("الضغط ما صغّرش الفيديو")
+    return str(out)
